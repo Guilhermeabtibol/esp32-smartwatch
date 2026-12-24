@@ -70,7 +70,6 @@ void aoDesconectar(BLEServer servidor, const BLEConnInfo &conn, uint8_t motivo) 
 // Roda na tarefa do Bluetooth: so guarda, o loop() processa
 void aoReceber(BLECharacteristic c, const BLEConnInfo &conn) {
   String valor = c.getStringValue();
-  Serial.printf("[BLE] recebeu %u bytes\n", valor.length());
   xSemaphoreTake(trava, portMAX_DELAY);
   if (entrada.length() < 4000) entrada += valor;
   xSemaphoreGive(trava);
@@ -206,6 +205,10 @@ int naoLidas = 0;
 // Musica
 String musTitulo, musArtista;
 bool musTocando = false, temMusica = false;
+int musDur = 0, musPos = 0;      // segundos (0 = desconhecido)
+unsigned long musPosEm = 0;      // quando a posicao chegou
+int volume = -1;                 // volume do celular, 0 a 100
+unsigned long volumeEm = 0;      // quando mudou (mostra a barra por 1,5 s)
 
 // Ligacao
 bool chamando = false;
@@ -489,7 +492,10 @@ void desenhaRelogio() {
 
   if (temHora) {
     const char *dias[] = {"DOM", "SEG", "TER", "QUA", "QUI", "SEX", "SÁB"};
-    snprintf(texto, sizeof(texto), "%s %02d/%02d", dias[t.tm_wday], t.tm_mday, t.tm_mon + 1);
+    if (temClima)
+      snprintf(texto, sizeof(texto), "%s %02d/%02d  %d°", dias[t.tm_wday], t.tm_mday, t.tm_mon + 1, climaTemp);
+    else
+      snprintf(texto, sizeof(texto), "%s %02d/%02d", dias[t.tm_wday], t.tm_mday, t.tm_mon + 1);
     linhaSobre(texto, 62);
   } else {
     linhaSobre(online() ? "sincronizando..." : "abra o Gadgetbridge", 62);
@@ -575,8 +581,15 @@ void desenhaTocando() {
   }
   linha(decodifica(musTitulo, entrouEm), 12);
   linha(decodifica(musArtista, entrouEm + 300), 29);
+  if (musDur > 0) {  // barra de progresso, andando enquanto toca
+    long pos = musPos + (musTocando ? (long)(millis() - musPosEm) / 1000 : 0);
+    pos = constrain(pos, 0L, (long)musDur);
+    tela.drawHLine(8, 35, 112);
+    tela.drawBox(8, 34, pos * 112 / musDur, 3);
+    tela.drawBox(6 + pos * 112 / musDur, 32, 3, 7);
+  }
   if (!demoOnline && millis() - entrouEm < 3000) {
-    linha("Segure OK: voltar", 53);
+    linha("segure Sobe/Desce=vol", 53);
     return;
   }
   tela.drawTriangle(34, 42, 34, 54, 26, 48);
@@ -765,6 +778,18 @@ void desenhaAlarmes() {
     if (a.on) tela.drawDisc(121, y - 4, 3);
     else tela.drawCircle(112, y - 4, 2);
   }
+}
+
+// Barra de volume por cima da tela, quando o volume do celular muda
+void desenhaVolume() {
+  char texto[8];
+  limpa(4, 42, 120, 20);
+  tela.drawFrame(4, 42, 120, 20);
+  tela.drawStr(9, 56, "VOL");
+  tela.drawFrame(32, 48, 64, 8);
+  tela.drawBox(34, 50, volume * 60 / 100, 4);
+  snprintf(texto, sizeof(texto), "%d%%", volume);
+  tela.drawStr(120 - tela.getStrWidth(texto), 56, texto);
 }
 
 void desenhaTempo(const char *nome, const char *valor, const char *ajuda) {
@@ -1056,8 +1081,12 @@ void desenhaDemo() {
       musArtista = "Synth Kids";
       musTocando = (t / 1600) % 3 != 2;  // pausa e volta
       temMusica = true;
+      int du = musDur, po = musPos;
+      unsigned long pe = musPosEm;
+      musDur = 214; musPos = 61 + t / 1000; musPosEm = millis();
       desenhaTocando();
       musTitulo = tit; musArtista = art; musTocando = toc; temMusica = tem;
+      musDur = du; musPos = po; musPosEm = pe;
       break;
     }
 
@@ -1190,6 +1219,7 @@ void desenha() {
       case DIAGNOSTICO: desenhaDiagnostico(); break;
     }
     if (atual != LANTERNA) barraVoltar();
+    if (volume >= 0 && millis() - volumeEm < 1500) desenhaVolume();
   }
   tela.sendBuffer();
 }
@@ -1266,11 +1296,22 @@ void trataGB(const String &json) {
       chamando = false;  // accept, start, end, reject, outgoing...
     }
   } else if (tipo == "musicinfo") {
-    if (campo(json, "track", v)) musTitulo = v;
+    if (campo(json, "track", v)) {
+      if (v != musTitulo) {  // faixa nova: posicao volta ao inicio
+        musPos = 0;
+        musPosEm = millis();
+      }
+      musTitulo = v;
+    }
     if (campo(json, "artist", v)) musArtista = v;
+    musDur = campo(json, "dur", v) ? atoi(v.c_str()) : 0;
     temMusica = true;
   } else if (tipo == "musicstate") {
     if (campo(json, "state", v)) musTocando = v == "play";
+    if (campo(json, "position", v)) {
+      musPos = atoi(v.c_str());
+      musPosEm = millis();
+    }
     temMusica = true;
   } else if (tipo == "weather") {
     if (campo(json, "temp", v)) climaTemp = lround(atof(v.c_str()) - 273.15);  // vem em Kelvin
@@ -1325,6 +1366,13 @@ void trataGB(const String &json) {
       }
     }
     Serial.printf("[alarme] %d recebidos do celular\n", nAlarmes);
+  } else if (tipo == "audio") {  // volume do celular mudou
+    if (campo(json, "v", v)) {
+      volume = constrain((int)lround(atof(v.c_str())), 0, 100);
+      volumeEm = millis();
+    }
+  } else if (tipo == "relogio") {  // controle remoto pelo celular
+    trataRemoto(json);
   } else if (tipo == "is_gps_active") {
     envia("{\"t\":\"gps_power\",\"status\":false}");  // o relogio nao usa GPS
   } else if (tipo == "actfetch") {
@@ -1390,6 +1438,27 @@ void processaLinha(String linha) {
   if (extraiGB(limpo, json)) trataGB(json);
 }
 
+// Linhas que chegam pela serial (Serial Monitor ou script) sao tratadas como se
+// viessem do celular. Ex.: GB({"t":"notify","id":5,"src":"Teste","body":"Oi"})
+// Linhas comecando com ">" sao enviadas ao celular. Ex.: >{"t":"music","n":"volumeup"}
+void leSerial() {
+  static String linha = "";
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (linha.length()) {
+        Serial.print("[serial] ");
+        Serial.println(linha.substring(0, 80));
+        if (linha[0] == '>') envia(linha.substring(1));  // ">{...}" vai direto ao celular
+        else processaLinha(linha);
+      }
+      linha = "";
+    } else if (linha.length() < 1500) {
+      linha += c;
+    }
+  }
+}
+
 void leCelular() {
   xSemaphoreTake(trava, portMAX_DELAY);
   String dados = entrada;
@@ -1412,6 +1481,34 @@ void leCelular() {
 }
 
 // ==================== Acoes ====================
+// Tela Musica: toque curto em Sobe/Desce troca a faixa (ao soltar);
+// segurar muda o volume, repetindo enquanto estiver apertado.
+const unsigned long SEGURAR_VOLUME = 450, REPETIR_VOLUME = 220;
+
+void botoesMusica(bool agir) {
+  static bool estava[2] = {false, false};
+  static bool mudouVolume[2] = {false, false};
+  static unsigned long desde[2] = {0, 0}, ultimo[2] = {0, 0};
+  for (int i = 0; i < 2; i++) {  // 0 = Sobe, 1 = Desce
+    bool agora = antes[i];
+    if (agora && !estava[i]) {
+      desde[i] = millis();
+      mudouVolume[i] = false;
+    }
+    if (agir && agora && millis() - desde[i] > SEGURAR_VOLUME && millis() - ultimo[i] > REPETIR_VOLUME) {
+      ultimo[i] = millis();
+      mudouVolume[i] = true;
+      envia(i == 0 ? "{\"t\":\"music\",\"n\":\"volumeup\"}" : "{\"t\":\"music\",\"n\":\"volumedown\"}");
+      if (volume >= 0) volume = constrain(volume + (i == 0 ? 7 : -7), 0, 100);  // o celular corrige depois
+      volumeEm = millis();
+    }
+    if (agir && !agora && estava[i] && !mudouVolume[i]) {
+      envia(i == 0 ? "{\"t\":\"music\",\"n\":\"previous\"}" : "{\"t\":\"music\",\"n\":\"next\"}");
+    }
+    estava[i] = agora;
+  }
+}
+
 void trataBotoes(bool subir, bool descer, int ok) {
   if (atual == DEMO) {
     if (ok == 2) {
@@ -1474,9 +1571,7 @@ void trataBotoes(bool subir, bool descer, int ok) {
       if (ok) abre(antesDoAviso == AVISO ? RELOGIO : antesDoAviso);
       break;
 
-    case TOCANDO:
-      if (subir) envia("{\"t\":\"music\",\"n\":\"previous\"}");
-      if (descer) envia("{\"t\":\"music\",\"n\":\"next\"}");
+    case TOCANDO:  // Sobe/Desce ficam em botoesMusica(): toque troca a faixa, segurar muda o volume
       if (ok) {
         envia(musTocando ? "{\"t\":\"music\",\"n\":\"pause\"}" : "{\"t\":\"music\",\"n\":\"play\"}");
         musTocando = !musTocando;  // o celular confirma depois
@@ -1547,6 +1642,91 @@ void trataBotoes(bool subir, bool descer, int ok) {
   }
 }
 
+// ==================== Controle remoto ====================
+// Comandos vindos do celular (app de automacao -> "Permitir intents" do Gadgetbridge):
+//   GB({"t":"relogio","cmd":"botao","b":"sobe"})   b: sobe, desce, ok, voltar, vol+, vol-
+//   GB({"t":"relogio","cmd":"tela","v":"musica"})  v: relogio, menu, mensagens, musica,
+//        navegacao, clima, achar, alarmes, cronometro, timer, lanterna, demo, ajustes, diagnostico
+//   GB({"t":"relogio","cmd":"brilho","v":"2"})     0 baixo, 1 medio, 2 alto
+//   GB({"t":"relogio","cmd":"chuva","v":"liga"})   liga, desliga ou troca
+//   GB({"t":"relogio","cmd":"mensagem","title":"Oi","body":"texto"})
+const char *nomesTelas[] = {"relogio", "menu", "mensagens", "musica", "navegacao", "clima",
+                            "achar", "alarmes", "cronometro", "timer", "lanterna", "demo",
+                            "ajustes", "diagnostico"};
+const Tela telasRemotas[] = {RELOGIO, MENU, MENSAGENS, TOCANDO, NAVEGACAO, CLIMA,
+                             ACHAR, ALARMES, CRONOMETRO, TIMER, LANTERNA, DEMO,
+                             AJUSTES, DIAGNOSTICO};
+
+void abreRemoto(Tela nova) {
+  if (atual == LANTERNA && nova != LANTERNA) tela.setContrast(niveis[brilho]);
+  abre(nova);
+  if (nova == LANTERNA) tela.setContrast(255);
+  if (nova == DEMO) iniciaDemo();
+  if (nova == MENSAGENS) {
+    naoLidas = 0;
+    avisoSel = 0;
+  }
+}
+
+void trataRemoto(const String &json) {
+  String cmd, v;
+  campo(json, "cmd", cmd);
+  acorda();
+  Serial.printf("[remoto] %s\n", cmd.c_str());
+
+  if (cmd == "botao") {
+    campo(json, "b", v);
+    bool sobe = v == "sobe", desce = v == "desce";
+    int ok = v == "ok" ? 1 : v == "voltar" ? 2 : 0;
+    // alertas primeiro, como nos botoes fisicos
+    if (chamando) {
+      if (sobe) envia("{\"t\":\"call\",\"n\":\"ACCEPT\"}");
+      if (desce) envia("{\"t\":\"call\",\"n\":\"REJECT\"}");
+      chamando = false;
+      return;
+    }
+    if (alarme || procurado || despertando) {
+      alarme = procurado = despertando = false;
+      return;
+    }
+    if (v == "vol+" || v == "vol-") {
+      envia(v == "vol+" ? "{\"t\":\"music\",\"n\":\"volumeup\"}" : "{\"t\":\"music\",\"n\":\"volumedown\"}");
+      if (volume >= 0) volume = constrain(volume + (v == "vol+" ? 7 : -7), 0, 100);
+      volumeEm = millis();
+      return;
+    }
+    if (atual == TOCANDO && (sobe || desce)) {  // nos botoes fisicos isso e feito ao soltar
+      envia(sobe ? "{\"t\":\"music\",\"n\":\"previous\"}" : "{\"t\":\"music\",\"n\":\"next\"}");
+      return;
+    }
+    if (sobe || desce || ok) trataBotoes(sobe, desce, ok);
+
+  } else if (cmd == "tela") {
+    campo(json, "v", v);
+    for (unsigned i = 0; i < sizeof(nomesTelas) / sizeof(nomesTelas[0]); i++) {
+      if (v == nomesTelas[i]) {
+        abreRemoto(telasRemotas[i]);
+        return;
+      }
+    }
+
+  } else if (cmd == "brilho") {
+    if (campo(json, "v", v)) {
+      brilho = constrain(atoi(v.c_str()), 0, 2);
+      if (atual != LANTERNA) tela.setContrast(niveis[brilho]);
+      memoria.putInt("brilho", brilho);
+    }
+
+  } else if (cmd == "chuva") {
+    campo(json, "v", v);
+    chuvaLigada = v == "liga" ? true : v == "desliga" ? false : !chuvaLigada;
+    memoria.putBool("chuva", chuvaLigada);
+
+  } else if (cmd == "mensagem") {  // usa os mesmos campos de uma notificacao
+    novoAviso(json);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   for (int pino : botoes) pinMode(pino, INPUT_PULLUP);
@@ -1570,6 +1750,7 @@ void setup() {
 void loop() {
   static bool ignorar = false;  // ignora o toque que acordou a tela
   leCelular();
+  leSerial();
 
   bool subir = apertou(0);
   bool descer = apertou(1);
@@ -1610,6 +1791,8 @@ void loop() {
     acorda();
   }
 
+  bool podeAgir = !ignorar && !chamando && !procurado && !alarme && !despertando;
+  botoesMusica(podeAgir && atual == TOCANDO);
   if (ignorar) {
     if (!algum) ignorar = false;
   } else if (subir || descer || ok) {
