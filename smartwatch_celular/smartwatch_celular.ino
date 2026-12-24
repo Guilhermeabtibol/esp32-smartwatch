@@ -10,12 +10,18 @@
 #include <time.h>
 #include "gb.h"
 
-enum Tela { RELOGIO, MENU, MENSAGENS, AVISO, TOCANDO, CLIMA, ACHAR,
-            CRONOMETRO, TIMER, LANTERNA, AJUSTES, DIAGNOSTICO };
+enum Tela { RELOGIO, MENU, MENSAGENS, AVISO, TOCANDO, NAVEGACAO, CLIMA, ACHAR,
+            ALARMES, CRONOMETRO, TIMER, LANTERNA, DEMO, AJUSTES, DIAGNOSTICO };
 
 struct Aviso {
   long id;
   String app, titulo, texto;
+};
+
+// Alarme vindo do celular. rep: bits dos dias (seg = 1 ... dom = 64); 0 = uma vez
+struct AlarmeCel {
+  uint8_t h, m, rep;
+  bool on;
 };
 
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C tela(U8G2_R0, U8X8_PIN_NONE);
@@ -25,6 +31,7 @@ Preferences memoria;
 #define CHUVA  u8g2_font_5x7_tr
 #define GRANDE u8g2_font_logisoso32_tn
 #define MEDIA  u8g2_font_logisoso24_tn
+#define NEGRITO u8g2_font_9x15B_tf
 
 const char SIMBOLOS[] = "0123456789ABCDEFXZ$#@%&*+=<>:;|/\\?";
 const int NSIMBOLOS = sizeof(SIMBOLOS) - 1;
@@ -36,6 +43,9 @@ const int NSIMBOLOS = sizeof(SIMBOLOS) - 1;
 
 BLECharacteristic saida;
 volatile bool conectado = false;
+bool demoOnline = false;   // a demonstracao finge que o celular esta conectado
+time_t horaDemo = 0;       // hora de exemplo quando o relogio ainda nao tem hora
+bool online() { return conectado || demoOnline; }
 volatile bool reconectou = false;  // manda versao e bateria na primeira linha
 volatile uint16_t mtuAtual = 23;   // tamanho de pacote combinado com o celular
 bool temHora = false;
@@ -175,11 +185,12 @@ Tela atual = RELOGIO;
 Tela antesDoAviso = RELOGIO;
 unsigned long entrouEm = 0;
 
-const char *itens[] = {"Mensagens", "Musica", "Clima", "Achar celular", "Cronometro",
-                       "Timer", "Lanterna", "Ajustes", "Diagnostico"};
-const Tela destinos[] = {MENSAGENS, TOCANDO, CLIMA, ACHAR, CRONOMETRO,
-                         TIMER, LANTERNA, AJUSTES, DIAGNOSTICO};
-const int total = 9;
+const char *itens[] = {"Mensagens", "Musica", "Navegacao", "Clima", "Achar celular",
+                       "Alarmes", "Cronometro", "Timer", "Lanterna", "Demonstracao",
+                       "Ajustes", "Diagnostico"};
+const Tela destinos[] = {MENSAGENS, TOCANDO, NAVEGACAO, CLIMA, ACHAR,
+                         ALARMES, CRONOMETRO, TIMER, LANTERNA, DEMO, AJUSTES, DIAGNOSTICO};
+const int total = 12;
 int selecionado = 0;
 int primeiro = 0;  // primeiro item visivel
 
@@ -204,6 +215,21 @@ String chamadaNome;
 bool temClima = false;
 int climaTemp = 0, climaMin = 0, climaMax = 0, climaUmid = 0;
 String climaTexto, climaLocal;
+
+// Navegacao (OsmAnd e outros apps de rota, pelo Gadgetbridge)
+bool navAtiva = false;
+String navInstr, navDist, navAcao, navEta;
+Tela antesDaNav = RELOGIO;
+
+// Alarmes do celular. rep: bits dos dias (seg = 1, ter = 2 ... dom = 64); 0 = uma vez
+const int MAX_ALARMES = 8;
+AlarmeCel alarmes[MAX_ALARMES];
+int nAlarmes = 0;
+bool despertando = false;
+int despertouIdx = -1;
+long ultimoMinutoTocado = -1;   // evita tocar duas vezes no mesmo minuto
+uint8_t jaTocouUmaVez = 0;      // bits: alarmes "uma vez" que ja tocaram
+unsigned long despertouEm = 0;
 
 // Achar
 bool procurado = false;       // o celular quer achar o relogio
@@ -423,7 +449,8 @@ int quebra(const String &texto, String linhas[], int max) {
 
 void desenhaRelogio() {
   char texto[24];
-  time_t agora = time(nullptr);
+  time_t agora = horaDemo ? horaDemo + millis() / 1000 % 60 : time(nullptr);
+  bool temHora = ::temHora || horaDemo;
   struct tm t;
   gmtime_r(&agora, &t);
 
@@ -435,13 +462,15 @@ void desenhaRelogio() {
     unsigned long s = (timerFim - millis()) / 1000 + 1;
     snprintf(texto, sizeof(texto), "> timer %lu:%02lu", s / 60, s % 60);
     topo = texto;
+  } else if (navAtiva) {
+    topo = "> " + navDist + " " + navInstr;
   } else if (naoLidas > 0) {
     snprintf(texto, sizeof(texto), "> %d msg nova%s", naoLidas, naoLidas > 1 ? "s" : "");
     topo = texto;
-  } else if (temMusica && musTocando && conectado) {
+  } else if (temMusica && musTocando && online()) {
     topo = "> " + musTitulo;
   } else {
-    topo = conectado ? "[ ONLINE ]" : "[ OFFLINE ]";
+    topo = online() ? "[ ONLINE ]" : "[ OFFLINE ]";
   }
   linhaSobre(topo, 10);
 
@@ -463,7 +492,7 @@ void desenhaRelogio() {
     snprintf(texto, sizeof(texto), "%s %02d/%02d", dias[t.tm_wday], t.tm_mday, t.tm_mon + 1);
     linhaSobre(texto, 62);
   } else {
-    linhaSobre(conectado ? "sincronizando..." : "abra o Gadgetbridge", 62);
+    linhaSobre(online() ? "sincronizando..." : "abra o Gadgetbridge", 62);
   }
   falha();
 }
@@ -516,7 +545,10 @@ void desenhaAviso() {
     linha("mensagem apagada", 34);
     return;
   }
-  Aviso &a = avisos[avisoAberto];
+  desenhaAvisoDe(avisos[avisoAberto]);
+}
+
+void desenhaAvisoDe(const Aviso &a) {
   String cabeca = a.app;
   cabeca.toUpperCase();
   titulo(cabeca.c_str());
@@ -535,15 +567,15 @@ void desenhaAviso() {
 }
 
 void desenhaTocando() {
-  if (!conectado || !temMusica) {
+  if (!online() || !temMusica) {
     titulo("MUSICA");
-    linha(conectado ? "nada tocando" : "sem celular", 34);
+    linha(online() ? "nada tocando" : "sem celular", 34);
     linha("Segure OK: voltar", 56);
     return;
   }
   linha(decodifica(musTitulo, entrouEm), 12);
   linha(decodifica(musArtista, entrouEm + 300), 29);
-  if (millis() - entrouEm < 3000) {
+  if (!demoOnline && millis() - entrouEm < 3000) {
     linha("Segure OK: voltar", 53);
     return;
   }
@@ -563,7 +595,7 @@ void desenhaClima() {
   char texto[24];
   titulo(temClima ? climaLocal.c_str() : "CLIMA");
   if (!temClima) {
-    linha(conectado ? "sem dados ainda" : "sem celular", 34);
+    linha(online() ? "sem dados ainda" : "sem celular", 34);
     linha("ative no Gadgetbridge", 52);
     return;
   }
@@ -583,7 +615,7 @@ void desenhaClima() {
 
 void desenhaAchar() {
   titulo("ACHAR CELULAR");
-  if (!conectado) {
+  if (!online()) {
     linha("sem celular", 38);
     return;
   }
@@ -597,6 +629,141 @@ void desenhaAchar() {
   } else {
     linha("faz o celular tocar", 32);
     linha("OK: tocar", 52);
+  }
+}
+
+// Linha de 3 px de espessura
+void linhaGrossa(int x0, int y0, int x1, int y1) {
+  for (int d = -1; d <= 1; d++) {
+    tela.drawLine(x0 + d, y0, x1 + d, y1);
+    tela.drawLine(x0, y0 + d, x1, y1 + d);
+  }
+}
+
+// Seta saindo de (x, y) no angulo dado (0 = frente, -90 = esquerda, 90 = direita)
+void setaAngulo(int x, int y, int graus, int tam) {
+  float a = graus * PI / 180.0;
+  int x1 = x + sin(a) * tam, y1 = y - cos(a) * tam;
+  linhaGrossa(x, y, x1, y1);
+  float esq = a - 2.5, dir = a + 2.5;  // pontas da cabeca da seta
+  tela.drawTriangle(x1 + sin(a) * 6, y1 - cos(a) * 6,
+                    x1 + sin(esq) * 7, y1 - cos(esq) * 7,
+                    x1 + sin(dir) * 7, y1 - cos(dir) * 7);
+}
+
+// Desenha a manobra centrada em (cx, cy), numa area de uns 50x50
+void desenhaSeta(const String &acao, int cx, int cy) {
+  if (acao == "finish") {  // bandeira de chegada
+    linhaGrossa(cx - 10, cy + 20, cx - 10, cy - 20);
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 3; j++)
+        if ((i + j) % 2 == 0) tela.drawBox(cx - 8 + i * 6, cy - 20 + j * 6, 6, 6);
+    tela.drawFrame(cx - 8, cy - 20, 24, 18);
+    return;
+  }
+  if (acao == "offroute") {  // fora da rota
+    tela.setFont(MEDIA);
+    tela.drawStr(cx - 8, cy + 12, "?");
+    tela.setFont(LETRA);
+    tela.drawStr(cx - 21, cy + 24, "fora!");
+    return;
+  }
+  if (acao.startsWith("roundabout")) {  // rotatoria: circulo e saida
+    tela.drawCircle(cx, cy, 9);
+    tela.drawCircle(cx, cy, 8);
+    linhaGrossa(cx, cy + 22, cx, cy + 10);
+    int graus = acao.endsWith("left") ? -90 : acao.endsWith("right") ? 90
+              : acao.endsWith("uturn") ? 180 : 0;
+    float a = graus * PI / 180.0;
+    setaAngulo(cx + sin(a) * 9, cy - cos(a) * 9, graus, 9);
+    return;
+  }
+  if (acao.startsWith("uturn")) {  // retorno em U
+    int lado = acao.endsWith("right") ? 1 : -1;
+    int xb = cx + lado * 7, xa = cx - lado * 7;
+    linhaGrossa(xb, cy + 20, xb, cy - 6);
+    for (int k = 0; k <= 180; k += 15) {  // curva do U
+      float a = k * PI / 180.0;
+      tela.drawDisc(cx + lado * 7 * cos(a), cy - 6 - 7 * sin(a), 1);
+    }
+    setaAngulo(xa, cy - 6, 180, 12);
+    return;
+  }
+  int graus = 0;
+  if (acao == "left") graus = -90;
+  else if (acao == "right") graus = 90;
+  else if (acao == "left_slight") graus = -45;
+  else if (acao == "right_slight") graus = 45;
+  else if (acao == "left_sharp") graus = -135;
+  else if (acao == "right_sharp") graus = 135;
+  else if (acao == "keep_left") graus = -25;
+  else if (acao == "keep_right") graus = 25;
+  if (graus == 0) {  // seguir em frente
+    setaAngulo(cx, cy + 20, 0, 32);
+    return;
+  }
+  linhaGrossa(cx, cy + 22, cx, cy);  // vem de baixo e vira
+  setaAngulo(cx, cy, graus, 16);
+}
+
+void desenhaNavegacao() {
+  if (!navAtiva) {
+    titulo("NAVEGACAO");
+    linha("sem rota ativa", 32);
+    linha("use o OsmAnd", 50);
+    return;
+  }
+  // instrucao no topo, passando se for longa
+  linha(decodifica(navInstr, entrouEm, 15), 10);
+  tela.drawHLine(0, 13, 128);
+  tela.drawFrame(0, 15, 52, 49);
+  desenhaSeta(navAcao, 26, 39);
+
+  tela.setFont(NEGRITO);
+  String d = navDist.length() ? navDist : "--";
+  tela.drawUTF8(56 + max(0, (72 - (int)tela.getUTF8Width(d.c_str())) / 2), 35, d.c_str());
+  tela.setFont(LETRA);
+  if (navEta.length()) {
+    String eta = "chega " + navEta;
+    tela.drawUTF8(56 + max(0, (72 - (int)tela.getUTF8Width(eta.c_str())) / 2), 54, eta.c_str());
+  }
+}
+
+String horaTexto(int h, int m) {
+  char t[8];
+  snprintf(t, sizeof(t), "%02d:%02d", h, m);
+  return t;
+}
+
+// Dias de um alarme: "todo dia", "seg-sex", "uma vez" ou letras dos dias
+String diasTexto(uint8_t rep) {
+  if (rep == 0) return "uma vez";
+  if ((rep & 127) == 127) return "todo dia";
+  if ((rep & 127) == 31) return "seg-sex";
+  if ((rep & 127) == 96) return "fim de sem.";
+  const char *letras = "STQQSSD";  // seg ... dom
+  String r;
+  for (int i = 0; i < 7; i++) r += (rep & (1 << i)) ? letras[i] : '.';
+  return r;
+}
+
+void desenhaAlarmes() {
+  titulo("ALARMES");
+  if (nAlarmes == 0) {
+    linha(online() ? "nenhum no celular" : "sem celular", 34);
+    linha("crie no Gadgetbridge", 52);
+    return;
+  }
+  rolagem = constrain(rolagem, 0, max(0, nAlarmes - 3));
+  for (int i = 0; i < 3 && rolagem + i < nAlarmes; i++) {
+    AlarmeCel &a = alarmes[rolagem + i];
+    int y = 25 + i * 13;
+    String t = horaTexto(a.h, a.m) + " " + diasTexto(a.rep);
+    tela.drawUTF8(2, y, t.c_str());
+    // chave liga/desliga
+    tela.drawRFrame(108, y - 8, 18, 9, 4);
+    if (a.on) tela.drawDisc(121, y - 4, 3);
+    else tela.drawCircle(112, y - 4, 2);
   }
 }
 
@@ -783,13 +950,224 @@ void verificaTudo() {
   }
 }
 
+// ==================== Demonstracao ====================
+// Passa sozinha pelas telas com dados de exemplo, para filmar o relogio.
+// Desce: proxima cena  Sobe: cena anterior  OK: pausa  Segurar OK: sai.
+// Os dados reais sao trocados so durante o desenho e devolvidos logo depois.
+const int NCENAS = 11;
+// tempo de cada cena (sem contar o cartao de entrada)
+const unsigned long DURACAO[NCENAS] = {4500, 5500, 4500, 6500, 5000, 4500, 7000, 4500, 5500, 4500, 5000};
+const char *NOMES[NCENAS] = {"", "relogio", "menu", "mensagens", "musica", "ligacao",
+                             "navegacao", "clima", "alarmes", "cronometro", ""};
+const unsigned long CARTAO = 1100;  // cartao "> modulo" antes de cada cena
+
+unsigned long duracaoCena(int c) {
+  return DURACAO[c] + (NOMES[c][0] ? CARTAO : 0);
+}
+
+// Faixas invertidas espalhadas pela tela
+void faixas(int quantas, uint32_t semente) {
+  tela.setDrawColor(2);
+  for (int k = 0; k < quantas; k++) {
+    uint32_t h = mistura(semente, k, 11);
+    int y = h % 62, alt = 1 + (h >> 8) % 4;
+    int x = (h >> 12) % 40, larg = 60 + (h >> 18) % 68;
+    tela.drawBox(x, y, min(128 - x, larg), alt);
+  }
+  tela.setDrawColor(1);
+}
+int cena = 0;
+unsigned long cenaInicio = 0, pausadaEm = 0;
+bool demoPausada = false;
+
+void iniciaDemo() {
+  cena = 0;
+  cenaInicio = millis();
+  demoPausada = false;
+  iniciaChuva();
+}
+
+void mudaCena(int passo) {
+  cena = (cena + NCENAS + passo) % NCENAS;
+  cenaInicio = millis();
+  demoPausada = false;
+}
+
+void desenhaDemo() {
+  if (!demoPausada && millis() - cenaInicio > duracaoCena(cena)) mudaCena(1);
+  unsigned long agora = demoPausada ? pausadaEm : millis();
+  bool temCartao = NOMES[cena][0];
+
+  // Cartao de entrada: chuva, nome do modulo se decodificando e barra de carga
+  if (temCartao && agora - cenaInicio < CARTAO) {
+    unsigned long c = agora - cenaInicio;
+    desenhaChuva();
+    String nome = String("> ") + NOMES[cena];
+    linhaSobre(decodifica(nome, cenaInicio + 150, 45), 30);
+    limpa(22, 40, 84, 10);
+    tela.drawFrame(24, 42, 80, 6);
+    tela.drawBox(26, 44, min(76UL, c * 76 / (CARTAO - 200)), 2);
+    if (c < 120 || c > CARTAO - 120) faixas(6, millis() / 40);  // entra e sai com falha
+    return;
+  }
+  unsigned long base = cenaInicio + (temCartao ? CARTAO : 0);  // inicio do conteudo
+  unsigned long t = agora - base;                               // tempo dentro da cena
+
+  unsigned long entrouReal = entrouEm;
+  int rolagemReal = rolagem, selReal = selecionado, primReal = primeiro;
+  entrouEm = base;
+  demoOnline = true;
+
+  switch (cena) {
+    case 0:  // abertura
+      desenhaChuva();
+      if (t > 400) linhaSobre(decodifica("WATCH//OS 2.0", base + 400, 70), 27);
+      if (t > 1800) linhaSobre(decodifica("smartwatch ESP32", base + 1800, 45), 45);
+      break;
+
+    case 1:  // relogio com a chuva
+      horaDemo = temHora ? 0 : 1798107000;  // 10:10 se ainda nao houver hora
+      desenhaRelogio();
+      horaDemo = 0;
+      break;
+
+    case 2: {  // menu descendo sozinho
+      int passo = t / 380;
+      selecionado = passo % total;
+      primeiro = constrain(selecionado - 1, 0, total - 3);
+      entrouEm = base + passo * 380;
+      desenhaMenu();
+      break;
+    }
+
+    case 3: {  // notificacao
+      Aviso a = {1, "WhatsApp", "Ana",
+                 "Bora testar o relógio hoje? Ele já mostra mensagens, música, rotas e até o clima!"};
+      rolagem = t > 3800 ? 2 : 0;
+      if (t > 3800) entrouEm = base + 3800;
+      desenhaAvisoDe(a);
+      break;
+    }
+
+    case 4: {  // musica
+      String tit = musTitulo, art = musArtista;
+      bool toc = musTocando, tem = temMusica;
+      musTitulo = "Neon Rain";
+      musArtista = "Synth Kids";
+      musTocando = (t / 1600) % 3 != 2;  // pausa e volta
+      temMusica = true;
+      desenhaTocando();
+      musTitulo = tit; musArtista = art; musTocando = toc; temMusica = tem;
+      break;
+    }
+
+    case 5: {  // ligacao
+      String nome = chamadaNome;
+      chamadaNome = "Mãe";
+      desenhaChamada();
+      chamadaNome = nome;
+      break;
+    }
+
+    case 6: {  // navegacao: quatro manobras
+      const char *acoes[] = {"right", "roundabout_right", "left_slight", "finish"};
+      const char *instr[] = {"Vire à direita na Av. Paulista", "Na rotatória, pegue a 2ª saída",
+                             "Mantenha à esquerda", "Você chegou!"};
+      const char *dist[] = {"350m", "120m", "60m", "0m"};
+      int k = min(3, (int)(t / 1750));
+      bool at = navAtiva;
+      String i0 = navInstr, d0 = navDist, a0 = navAcao, e0 = navEta;
+      navAtiva = true;
+      navInstr = instr[k]; navDist = dist[k]; navAcao = acoes[k]; navEta = "18:42";
+      entrouEm = base + k * 1750;
+      desenhaNavegacao();
+      navAtiva = at; navInstr = i0; navDist = d0; navAcao = a0; navEta = e0;
+      break;
+    }
+
+    case 7: {  // clima
+      bool tem = temClima;
+      int t0 = climaTemp, mi = climaMin, ma = climaMax, um = climaUmid;
+      String tx = climaTexto, lo = climaLocal;
+      temClima = true;
+      climaTemp = 27; climaMin = 19; climaMax = 29; climaUmid = 65;
+      climaTexto = "Parcialmente nublado";
+      climaLocal = "SÃO PAULO";
+      desenhaClima();
+      temClima = tem; climaTemp = t0; climaMin = mi; climaMax = ma; climaUmid = um;
+      climaTexto = tx; climaLocal = lo;
+      break;
+    }
+
+    case 8:  // alarmes e o despertador tocando
+      if (t < 2600) {
+        AlarmeCel guardados[MAX_ALARMES];
+        int n = nAlarmes;
+        memcpy(guardados, alarmes, sizeof(alarmes));
+        alarmes[0] = {6, 30, 31, true};
+        alarmes[1] = {9, 0, 96, false};
+        alarmes[2] = {22, 15, 127, true};
+        nAlarmes = 3;
+        rolagem = 0;
+        desenhaAlarmes();
+        memcpy(alarmes, guardados, sizeof(alarmes));
+        nAlarmes = n;
+      } else {
+        desenhaAlerta("ALARME 06:30", "aperte um botao");
+      }
+      break;
+
+    case 9: {  // cronometro correndo
+      bool ro = cronoRodando;
+      unsigned long ini = cronoInicio, soma = cronoSoma;
+      cronoRodando = true;
+      cronoInicio = base - 83000;  // comeca em 01:23
+      cronoSoma = 0;
+      desenhaCronometro();
+      cronoRodando = ro; cronoInicio = ini; cronoSoma = soma;
+      break;
+    }
+
+    case 10:  // encerramento
+      desenhaChuva();
+      if (t > 300) linhaSobre(decodifica("feito com ESP32", base + 300, 55), 27);
+      if (t > 1600) linhaSobre(decodifica("+ Gadgetbridge", base + 1600, 55), 45);
+      break;
+  }
+
+  // Falhas: de vez em quando uma faixa passa; no fim da cena a tela se desfaz
+  if (!demoPausada) {
+    uint32_t sorte = mistura(millis() / 70, cena, 5);
+    if (sorte % 23 == 0) faixas(1 + sorte % 2, millis() / 70);
+    long resta = (long)duracaoCena(cena) - (long)(millis() - cenaInicio);
+    if (resta < 320 && NOMES[cena][0]) faixas((320 - resta) / 22, millis() / 35);
+  }
+
+  if (demoPausada) {  // sinal de pausa no canto
+    limpa(117, 52, 11, 12);
+    tela.drawBox(119, 54, 3, 8);
+    tela.drawBox(124, 54, 3, 8);
+  }
+
+  demoOnline = false;
+  entrouEm = entrouReal;
+  rolagem = rolagemReal;
+  selecionado = selReal;
+  primeiro = primReal;
+}
+
 void desenha() {
   tela.clearBuffer();
   int preso = botaoPreso();
-  if (chamando) {
+  if (atual == DEMO && !chamando && !procurado && !despertando && !alarme) {
+    desenhaDemo();
+  } else if (chamando) {
     desenhaChamada();
   } else if (procurado) {
     desenhaAlerta("ACHOU O RELOGIO?", "aperte um botao");
+  } else if (despertando) {
+    String h = despertouIdx >= 0 ? horaTexto(alarmes[despertouIdx].h, alarmes[despertouIdx].m) : "";
+    desenhaAlerta("ALARME " + h, "aperte um botao");
   } else if (alarme) {
     desenhaAlerta("O TEMPO ACABOU!", "aperte um botao");
   } else if (preso >= 0) {
@@ -801,6 +1179,8 @@ void desenha() {
       case MENSAGENS:   desenhaMensagens(); break;
       case AVISO:       desenhaAviso(); break;
       case TOCANDO:     desenhaTocando(); break;
+      case NAVEGACAO:   desenhaNavegacao(); break;
+      case ALARMES:     desenhaAlarmes(); break;
       case CLIMA:       desenhaClima(); break;
       case ACHAR:       desenhaAchar(); break;
       case CRONOMETRO:  desenhaCronometro(); break;
@@ -854,6 +1234,7 @@ void novoAviso(const String &json) {
   nAvisos++;
   naoLidas = min(naoLidas + 1, nAvisos);
 
+  if (atual == DEMO) return;  // guarda sem interromper a demonstracao
   // Abre na hora, a menos que haja algo mais importante na tela
   if (atual != AVISO) antesDoAviso = atual;
   avisoAberto = 0;
@@ -902,6 +1283,82 @@ void trataGB(const String &json) {
   } else if (tipo == "find") {
     procurado = campo(json, "n", v) && v == "true";
     if (procurado) acorda();
+  } else if (tipo == "nav") {
+    String instr, dist, acao, eta;
+    campo(json, "instr", instr);
+    campo(json, "action", acao);
+    campo(json, "eta", eta);
+    if (campo(json, "distance", dist) && dist.length() && isDigit(dist[dist.length() - 1])) {
+      dist += "m";  // veio so o numero, em metros
+    }
+    bool tinha = navAtiva;
+    navAtiva = instr.length() || acao.length() || dist.length();
+    if (navAtiva) {
+      bool manobraNova = acao != navAcao || instr != navInstr;
+      navInstr = instr;
+      navDist = dist;
+      navAcao = acao;
+      navEta = eta;
+      if (!tinha && atual != DEMO) {  // rota comecou: abre a tela
+        if (atual != NAVEGACAO) antesDaNav = atual;
+        abre(NAVEGACAO);
+        acorda();
+      } else if (manobraNova && atual == NAVEGACAO) {
+        entrouEm = millis();  // decodifica a instrucao nova
+        acorda();
+      }
+    } else if (tinha && atual == NAVEGACAO) {  // rota acabou
+      abre(antesDaNav == NAVEGACAO ? RELOGIO : antesDaNav);
+    }
+  } else if (tipo == "alarm") {
+    String lista, item;
+    nAlarmes = 0;
+    jaTocouUmaVez = 0;
+    if (campo(json, "d", lista)) {
+      for (int k = 0; nAlarmes < MAX_ALARMES && itemLista(lista, k, item); k++) {
+        AlarmeCel a;
+        a.h = campo(item, "h", v) ? atoi(v.c_str()) % 24 : 0;
+        a.m = campo(item, "m", v) ? atoi(v.c_str()) % 60 : 0;
+        a.rep = campo(item, "rep", v) ? atoi(v.c_str()) & 127 : 0;
+        a.on = !campo(item, "on", v) || !(v == "false" || v == "0");  // sem "on" = ligado
+        alarmes[nAlarmes++] = a;
+      }
+    }
+    Serial.printf("[alarme] %d recebidos do celular\n", nAlarmes);
+  } else if (tipo == "is_gps_active") {
+    envia("{\"t\":\"gps_power\",\"status\":false}");  // o relogio nao usa GPS
+  } else if (tipo == "actfetch") {
+    // nao ha dados de atividade: comeca e termina a busca sem nada
+    envia("{\"t\":\"actfetch\",\"state\":\"start\"}");
+    envia("{\"t\":\"actfetch\",\"state\":\"end\",\"count\":0}");
+  } else if (tipo == "listRecs") {
+    envia("{\"t\":\"actTrksList\",\"list\":[]}");  // nenhuma gravacao de percurso
+  }
+}
+
+// Confere os alarmes do celular uma vez por segundo
+void confereAlarmes() {
+  static unsigned long antes = 0;
+  if (!temHora || millis() - antes < 1000) return;
+  antes = millis();
+  time_t agora = time(nullptr);
+  struct tm t;
+  gmtime_r(&agora, &t);
+  long minuto = agora / 60;
+  if (minuto == ultimoMinutoTocado) return;
+  uint8_t hoje = t.tm_wday == 0 ? 64 : 1 << (t.tm_wday - 1);  // seg = 1 ... dom = 64
+  for (int i = 0; i < nAlarmes; i++) {
+    AlarmeCel &a = alarmes[i];
+    if (!a.on || a.h != t.tm_hour || a.m != t.tm_min) continue;
+    if (a.rep == 0 ? (jaTocouUmaVez & (1 << i)) : !(a.rep & hoje)) continue;
+    if (a.rep == 0) jaTocouUmaVez |= 1 << i;
+    ultimoMinutoTocado = minuto;
+    despertando = true;
+    despertouIdx = i;
+    despertouEm = millis();
+    acorda();
+    Serial.printf("[alarme] tocando %02d:%02d\n", a.h, a.m);
+    return;
   }
 }
 
@@ -956,6 +1413,20 @@ void leCelular() {
 
 // ==================== Acoes ====================
 void trataBotoes(bool subir, bool descer, int ok) {
+  if (atual == DEMO) {
+    if (ok == 2) {
+      abre(MENU);
+      return;
+    }
+    if (descer) mudaCena(1);
+    if (subir) mudaCena(-1);
+    if (ok == 1) {
+      if (demoPausada) cenaInicio += millis() - pausadaEm;  // continua de onde parou
+      else pausadaEm = millis();
+      demoPausada = !demoPausada;
+    }
+    return;
+  }
   if (ok == 2) {  // segurar: volta uma tela
     if (atual == LANTERNA) tela.setContrast(niveis[brilho]);
     if (atual == AVISO) abre(antesDoAviso == AVISO ? RELOGIO : antesDoAviso);
@@ -978,6 +1449,7 @@ void trataBotoes(bool subir, bool descer, int ok) {
       if (ok) {
         abre(destinos[selecionado]);
         if (atual == LANTERNA) tela.setContrast(255);
+        if (atual == DEMO) iniciaDemo();
         if (atual == MENSAGENS) {
           naoLidas = 0;
           avisoSel = 0;
@@ -1009,6 +1481,11 @@ void trataBotoes(bool subir, bool descer, int ok) {
         envia(musTocando ? "{\"t\":\"music\",\"n\":\"pause\"}" : "{\"t\":\"music\",\"n\":\"play\"}");
         musTocando = !musTocando;  // o celular confirma depois
       }
+      break;
+
+    case ALARMES:
+      if (descer) rolagem++;
+      if (subir && rolagem > 0) rolagem--;
       break;
 
     case ACHAR:
@@ -1104,6 +1581,9 @@ void loop() {
     if (antes[i] && atual == DIAGNOSTICO) visto[i] = true;
   }
 
+  confereAlarmes();
+  if (despertando && millis() - despertouEm > 180000UL) despertando = false;  // para sozinho em 3 min
+
   if (timerRodando && (long)(millis() - timerFim) >= 0) {
     timerRodando = false;
     alarme = true;
@@ -1121,9 +1601,10 @@ void loop() {
 
   if (algum) {
     if (apagada) ignorar = true;
-    if (alarme || procurado) {
+    if (alarme || procurado || despertando) {
       alarme = false;
       procurado = false;
+      despertando = false;
       ignorar = true;
     }
     acorda();
@@ -1135,7 +1616,7 @@ void loop() {
     trataBotoes(subir, descer, ok);
   }
 
-  bool ocupada = alarme || chamando || procurado || atual == LANTERNA;
+  bool ocupada = alarme || chamando || procurado || despertando || atual == LANTERNA || atual == DEMO;
   if (!apagada && !ocupada && tempos[apagarTela] > 0 &&
       millis() - ultimoToque > tempos[apagarTela]) {
     apagada = true;

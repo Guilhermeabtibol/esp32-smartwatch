@@ -200,3 +200,23 @@ inline bool numeroApos(const String &linha, const char *trecho, double &valor) {
   valor = strtod(inicio, &fim);
   return fim != inicio;
 }
+
+// Copia o item k (0, 1, 2...) de uma lista JSON "[a,b,c]". Devolve false se nao houver.
+inline bool itemLista(const String &lista, int k, String &item) {
+  int n = lista.length();
+  int i = pulaEspacos(lista, 0);
+  if (i >= n || lista[i] != '[') return false;
+  i++;
+  for (int atual = 0; i < n; atual++) {
+    i = pulaEspacos(lista, i);
+    if (i >= n || lista[i] == ']') return false;
+    int fim = pulaValor(lista, i);
+    if (atual == k) {
+      item = lista.substring(i, fim);
+      return true;
+    }
+    i = pulaEspacos(lista, fim);
+    if (i < n && lista[i] == ',') i++;
+  }
+  return false;
+}
