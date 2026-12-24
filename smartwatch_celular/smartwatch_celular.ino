@@ -76,11 +76,8 @@ void aoReceber(BLECharacteristic c, const BLEConnInfo &conn) {
 }
 
 bool iniciaBluetooth() {
-  char nome[20];
-  uint64_t mac = ESP.getEfuseMac();  // ultimos bytes do MAC, como no Bangle.js
-  snprintf(nome, sizeof(nome), "Bangle.js %02x%02x",
-           (unsigned)((mac >> 32) & 0xFF), (unsigned)((mac >> 40) & 0xFF));
-  nomeBluetooth = nome;
+  // O Gadgetbridge so reconhece nomes que comecam com "Bangle.js"
+  nomeBluetooth = "Bangle.js GVOXX";
   if (!BLE.begin(nomeBluetooth)) {
     Serial.println("Erro ao ligar o Bluetooth");
     return false;
@@ -780,6 +777,269 @@ void desenhaAlarmes() {
   }
 }
 
+// ==================== Carrossel de cartoes ====================
+// Do relogio, Sobe/Desce passam de cartao em cartao (deslizando); OK abre a tela.
+const int NCARTOES = 13;
+const char *nomesCartoes[NCARTOES] = {"", "MENSAGENS", "MUSICA", "NAVEGACAO", "CLIMA", "ALARMES",
+                                      "CRONOMETRO", "TIMER", "ACHAR CELULAR", "LANTERNA",
+                                      "DEMONSTRACAO", "AJUSTES", "DIAGNOSTICO"};
+const Tela telasCartoes[NCARTOES] = {RELOGIO, MENSAGENS, TOCANDO, NAVEGACAO, CLIMA, ALARMES,
+                                     CRONOMETRO, TIMER, ACHAR, LANTERNA, DEMO, AJUSTES, DIAGNOSTICO};
+int cartao = 0;                 // 0 = relogio
+unsigned long cartaoEm = 0;     // quando chegou no cartao (decodifica o nome)
+
+// Deslizamento: guarda a imagem anterior e mistura com a nova por alguns quadros
+uint8_t imagemAntiga[1024];
+unsigned long deslizaEm = 0;
+int deslizaLado = 0;            // +1: conteudo vai para a esquerda; -1: para a direita
+const unsigned long DESLIZA = 230;
+
+void comecaDeslize(int lado) {
+  memcpy(imagemAntiga, tela.getBufferPtr(), 1024);  // o ultimo quadro desenhado
+  deslizaEm = millis();
+  deslizaLado = lado;
+}
+
+void aplicaDeslize() {
+  unsigned long t = millis() - deslizaEm;
+  if (deslizaLado == 0 || t >= DESLIZA) {
+    deslizaLado = 0;
+    return;
+  }
+  float p = (float)t / DESLIZA;
+  p = 1 - (1 - p) * (1 - p) * (1 - p);  // comeca rapido e freia no fim
+  int d = p * 128;                       // quanto ja andou
+  uint8_t *buf = tela.getBufferPtr();
+  static uint8_t linhaNova[128];
+  for (int pag = 0; pag < 8; pag++) {
+    uint8_t *nova = buf + pag * 128, *velha = imagemAntiga + pag * 128;
+    memcpy(linhaNova, nova, 128);
+    for (int x = 0; x < 128; x++) {
+      if (deslizaLado > 0) nova[x] = x < 128 - d ? velha[x + d] : linhaNova[x - (128 - d)];
+      else nova[x] = x < d ? linhaNova[x + 128 - d] : velha[x - d];
+    }
+  }
+}
+
+void mudaCartao(int passo) {
+  comecaDeslize(passo);
+  cartao = (cartao + NCARTOES + passo) % NCARTOES;
+  cartaoEm = millis();
+}
+
+// Corta o texto para caber na largura, com ".." no fim
+String corta(String t, int largura) {
+  if ((int)tela.getUTF8Width(t.c_str()) <= largura) return t;
+  while (t.length() && (int)tela.getUTF8Width((t + "..").c_str()) > largura) {
+    int i = t.length() - 1;
+    while (i > 0 && ((unsigned char)t[i] & 0xC0) == 0x80) i--;  // nao parte um acento
+    t = t.substring(0, i);
+  }
+  return t + "..";
+}
+
+// ---- icones de 28x28, com canto superior esquerdo em (x, y) ----
+void iconeNota(int x, int y) {
+  tela.drawDisc(x + 6, y + 22, 4);
+  tela.drawDisc(x + 20, y + 19, 4);
+  tela.drawBox(x + 9, y + 5, 2, 17);
+  tela.drawBox(x + 23, y + 2, 2, 17);
+  for (int k = 0; k < 3; k++) tela.drawLine(x + 9, y + 5 + k, x + 24, y + 2 + k);
+}
+void iconeCarta(int x, int y) {
+  tela.drawFrame(x + 1, y + 6, 26, 17);
+  tela.drawLine(x + 1, y + 6, x + 14, y + 16);
+  tela.drawLine(x + 26, y + 6, x + 14, y + 16);
+}
+void iconeClima(int x, int y) {
+  tela.drawDisc(x + 10, y + 10, 5);
+  for (int k = 0; k < 8; k++) {
+    float a = k * PI / 4;
+    tela.drawLine(x + 10 + cos(a) * 7, y + 10 + sin(a) * 7, x + 10 + cos(a) * 9, y + 10 + sin(a) * 9);
+  }
+  limpa(x + 6, y + 14, 22, 12);
+  tela.drawDisc(x + 13, y + 20, 5);
+  tela.drawDisc(x + 20, y + 18, 6);
+  tela.drawBox(x + 8, y + 20, 18, 6);
+}
+void iconeSino(int x, int y) {
+  tela.drawDisc(x + 14, y + 11, 8, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
+  tela.drawBox(x + 6, y + 11, 17, 8);
+  tela.drawBox(x + 3, y + 19, 23, 2);
+  tela.drawDisc(x + 14, y + 24, 2);
+  tela.drawBox(x + 13, y + 1, 3, 3);
+}
+void iconeCronometro(int x, int y) {
+  tela.drawCircle(x + 14, y + 16, 10);
+  tela.drawCircle(x + 14, y + 16, 9);
+  tela.drawBox(x + 11, y + 1, 7, 3);
+  tela.drawBox(x + 13, y + 3, 3, 3);
+  float a = millis() / 600.0;  // ponteiro girando
+  tela.drawLine(x + 14, y + 16, x + 14 + sin(a) * 7, y + 16 - cos(a) * 7);
+}
+void iconeAmpulheta(int x, int y) {
+  tela.drawBox(x + 5, y + 2, 18, 2);
+  tela.drawBox(x + 5, y + 24, 18, 2);
+  tela.drawTriangle(x + 7, y + 4, x + 21, y + 4, x + 14, y + 14);
+  tela.drawLine(x + 7, y + 24, x + 14, y + 14);
+  tela.drawLine(x + 21, y + 24, x + 14, y + 14);
+  tela.drawTriangle(x + 10, y + 24, x + 18, y + 24, x + 14, y + 20);
+}
+void iconeCelular(int x, int y) {
+  tela.drawRFrame(x + 8, y + 2, 12, 24, 2);
+  tela.drawHLine(x + 12, y + 22, 4);
+  int onda = millis() / 250 % 3;  // ondas saindo
+  for (int k = 0; k <= onda; k++) {
+    tela.drawCircle(x + 14, y + 14, 14 + k * 3, U8G2_DRAW_UPPER_RIGHT | U8G2_DRAW_LOWER_RIGHT);
+  }
+  limpa(x + 9, y + 3, 10, 18);
+  tela.drawRFrame(x + 8, y + 2, 12, 24, 2);
+}
+void iconeLampada(int x, int y) {
+  tela.drawCircle(x + 14, y + 11, 8);
+  tela.drawBox(x + 10, y + 19, 9, 2);
+  tela.drawBox(x + 11, y + 22, 7, 2);
+  tela.drawLine(x + 14, y + 7, x + 12, y + 15);
+  tela.drawLine(x + 14, y + 7, x + 16, y + 15);
+}
+void iconePlay(int x, int y) {
+  tela.drawRFrame(x + 1, y + 3, 26, 22, 3);
+  tela.drawTriangle(x + 10, y + 8, x + 10, y + 20, x + 20, y + 14);
+}
+void iconeEngrenagem(int x, int y) {
+  for (int k = 0; k < 8; k++) {
+    float a = k * PI / 4 + millis() / 2000.0;
+    tela.drawDisc(x + 14 + cos(a) * 10, y + 14 + sin(a) * 10, 2);
+  }
+  tela.drawDisc(x + 14, y + 14, 9);
+  tela.setDrawColor(0);
+  tela.drawDisc(x + 14, y + 14, 3);
+  tela.setDrawColor(1);
+}
+void iconeChip(int x, int y) {
+  tela.drawFrame(x + 6, y + 6, 16, 16);
+  tela.drawBox(x + 10, y + 10, 8, 8);
+  for (int k = 0; k < 4; k++) {
+    tela.drawVLine(x + 8 + k * 4, y + 2, 4);
+    tela.drawVLine(x + 8 + k * 4, y + 22, 4);
+    tela.drawHLine(x + 2, y + 8 + k * 4, 4);
+    tela.drawHLine(x + 22, y + 8 + k * 4, 4);
+  }
+}
+void iconeSeta(int x, int y) {
+  setaAngulo(x + 8, y + 24, 35, 22);
+}
+
+// Proximo alarme ligado (indice) ou -1
+int proximoAlarme() {
+  for (int i = 0; i < nAlarmes; i++) if (alarmes[i].on) return i;
+  return -1;
+}
+
+void desenhaCartao(int c) {
+  char texto[24];
+  String grande, pequeno;
+  switch (c) {
+    case 1:
+      snprintf(texto, sizeof(texto), "%d", nAvisos);
+      grande = texto;
+      pequeno = nAvisos ? avisos[0].app : "nenhuma";
+      iconeCarta(4, 18);
+      if (naoLidas > 0) tela.drawDisc(31, 20, 3);
+      break;
+    case 2:
+      grande = temMusica && online() ? musTitulo : "--";
+      pequeno = temMusica && online() ? musArtista : "nada tocando";
+      iconeNota(4, 18);
+      break;
+    case 3:
+      grande = navAtiva ? navDist : "--";
+      pequeno = navAtiva ? navInstr : "sem rota";
+      iconeSeta(4, 18);
+      break;
+    case 4:
+      if (temClima) snprintf(texto, sizeof(texto), "%d°", climaTemp);
+      grande = temClima ? texto : "--";
+      pequeno = temClima ? climaTexto : "sem dados";
+      iconeClima(4, 18);
+      break;
+    case 5: {
+      int a = proximoAlarme();
+      grande = a >= 0 ? horaTexto(alarmes[a].h, alarmes[a].m) : "--:--";
+      pequeno = a >= 0 ? diasTexto(alarmes[a].rep) : "nenhum ligado";
+      iconeSino(4, 18);
+      break;
+    }
+    case 6: {
+      unsigned long ms = cronoSoma + (cronoRodando ? millis() - cronoInicio : 0);
+      snprintf(texto, sizeof(texto), "%02lu:%02lu", ms / 60000 % 100, ms / 1000 % 60);
+      grande = texto;
+      pequeno = cronoRodando ? "rodando" : ms ? "parado" : "OK: abrir";
+      iconeCronometro(4, 18);
+      break;
+    }
+    case 7: {
+      unsigned long sec = timerRodando ? (timerFim - millis()) / 1000 + 1
+                        : timerResta ? timerResta / 1000 + 1 : timerMinutos * 60UL;
+      snprintf(texto, sizeof(texto), "%02lu:%02lu", sec / 60, sec % 60);
+      grande = texto;
+      pequeno = timerRodando ? "rodando" : timerResta ? "pausado" : "OK: abrir";
+      iconeAmpulheta(4, 18);
+      break;
+    }
+    case 8:
+      grande = online() ? "tocar" : "--";
+      pequeno = online() ? "OK: abrir" : "sem celular";
+      iconeCelular(4, 18);
+      break;
+    case 9:
+      grande = "luz";
+      pequeno = "OK: acender";
+      iconeLampada(4, 18);
+      break;
+    case 10:
+      grande = "demo";
+      pequeno = "OK: iniciar";
+      iconePlay(4, 18);
+      break;
+    case 11:
+      grande = nomesBrilho[brilho];
+      pequeno = chuvaLigada ? "chuva ligada" : "chuva desligada";
+      iconeEngrenagem(4, 18);
+      break;
+    case 12:
+      grande = !okBluetooth ? "ERRO" : conectado ? "BLE ok" : "BLE --";
+      snprintf(texto, sizeof(texto), "RAM %uK", (unsigned)(ESP.getFreeHeap() / 1024));
+      pequeno = texto;
+      iconeChip(4, 18);
+      break;
+  }
+
+  // nome no topo, como um prompt
+  String nome = String("> ") + nomesCartoes[c];
+  tela.drawUTF8(0, 9, decodifica(nome, cartaoEm, 18).c_str());
+  tela.drawHLine(0, 12, 128);
+
+  tela.drawVLine(36, 17, 30);
+  tela.setFont(NEGRITO);
+  tela.drawUTF8(41, 31, corta(grande, 87).c_str());
+  tela.setFont(LETRA);
+  tela.drawUTF8(41, 45, corta(pequeno, 87).c_str());
+
+  // pontos de pagina
+  int x0 = 64 - (NCARTOES - 1) * 7 / 2;
+  for (int i = 1; i < NCARTOES; i++) {
+    int x = x0 + (i - 1) * 7;
+    if (i == c) tela.drawBox(x - 1, 57, 4, 4);
+    else tela.drawPixel(x + 1, 59);
+  }
+}
+
+void desenhaCarrossel() {
+  if (cartao == 0) desenhaRelogio();
+  else desenhaCartao(cartao);
+}
+
 // Barra de volume por cima da tela, quando o volume do celular muda
 void desenhaVolume() {
   char texto[8];
@@ -982,7 +1242,7 @@ void verificaTudo() {
 const int NCENAS = 11;
 // tempo de cada cena (sem contar o cartao de entrada)
 const unsigned long DURACAO[NCENAS] = {4500, 5500, 4500, 6500, 5000, 4500, 7000, 4500, 5500, 4500, 5000};
-const char *NOMES[NCENAS] = {"", "relogio", "menu", "mensagens", "musica", "ligacao",
+const char *NOMES[NCENAS] = {"", "relogio", "cartoes", "mensagens", "musica", "ligacao",
                              "navegacao", "clima", "alarmes", "cronometro", ""};
 const unsigned long CARTAO = 1100;  // cartao "> modulo" antes de cada cena
 
@@ -1056,12 +1316,13 @@ void desenhaDemo() {
       horaDemo = 0;
       break;
 
-    case 2: {  // menu descendo sozinho
-      int passo = t / 380;
-      selecionado = passo % total;
-      primeiro = constrain(selecionado - 1, 0, total - 3);
-      entrouEm = base + passo * 380;
-      desenhaMenu();
+    case 2: {  // cartoes passando sozinhos
+      int passo = t / 650;
+      int c = 1 + passo % (NCARTOES - 1);
+      unsigned long cartaoReal = cartaoEm;
+      cartaoEm = base + passo * 650;
+      desenhaCartao(c);
+      cartaoEm = cartaoReal;
       break;
     }
 
@@ -1203,7 +1464,7 @@ void desenha() {
     desenhaPreso(preso);
   } else {
     switch (atual) {
-      case RELOGIO:     desenhaRelogio(); break;
+      case RELOGIO:     desenhaCarrossel(); break;
       case MENU:        desenhaMenu(); break;
       case MENSAGENS:   desenhaMensagens(); break;
       case AVISO:       desenhaAviso(); break;
@@ -1220,7 +1481,9 @@ void desenha() {
     }
     if (atual != LANTERNA) barraVoltar();
     if (volume >= 0 && millis() - volumeEm < 1500) desenhaVolume();
+    if (atual != RELOGIO && atual != LANTERNA && millis() - entrouEm < 90) faixas(5, millis() / 30);
   }
+  aplicaDeslize();
   tela.sendBuffer();
 }
 
@@ -1512,7 +1775,7 @@ void botoesMusica(bool agir) {
 void trataBotoes(bool subir, bool descer, int ok) {
   if (atual == DEMO) {
     if (ok == 2) {
-      abre(MENU);
+      abre(RELOGIO);
       return;
     }
     if (descer) mudaCena(1);
@@ -1524,17 +1787,35 @@ void trataBotoes(bool subir, bool descer, int ok) {
     }
     return;
   }
-  if (ok == 2) {  // segurar: volta uma tela
+  if (ok == 2) {  // segurar: volta para o cartao (ou do cartao para o relogio)
     if (atual == LANTERNA) tela.setContrast(niveis[brilho]);
-    if (atual == AVISO) abre(antesDoAviso == AVISO ? RELOGIO : antesDoAviso);
-    else if (atual == MENU || atual == RELOGIO) abre(RELOGIO);
-    else abre(MENU);
+    if (atual == AVISO && antesDoAviso != AVISO && antesDoAviso != RELOGIO) {
+      abre(antesDoAviso);
+    } else if (atual == RELOGIO) {
+      if (cartao != 0) {
+        comecaDeslize(-1);
+        cartao = 0;
+      }
+    } else {
+      abre(RELOGIO);
+    }
     return;
   }
 
   switch (atual) {
-    case RELOGIO:
-      if (ok || subir || descer) abre(MENU);
+    case RELOGIO:  // carrossel
+      if (descer) mudaCartao(1);
+      if (subir) mudaCartao(-1);
+      if (ok == 1 && cartao != 0) {
+        Tela destino = telasCartoes[cartao];
+        abre(destino);
+        if (destino == LANTERNA) tela.setContrast(255);
+        if (destino == DEMO) iniciaDemo();
+        if (destino == MENSAGENS) {
+          naoLidas = 0;
+          avisoSel = 0;
+        }
+      }
       break;
 
     case MENU:
@@ -1804,6 +2085,7 @@ void loop() {
       millis() - ultimoToque > tempos[apagarTela]) {
     apagada = true;
     abre(RELOGIO);
+    cartao = 0;
     tela.setPowerSave(1);
   }
 
